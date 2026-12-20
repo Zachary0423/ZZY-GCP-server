@@ -29,7 +29,33 @@
 
 ---
 
-## 二、 服务端部署（BBR + Xray VLESS REALITY）
+## 二、 本地 SSH 免密快捷登录配置
+
+1. **生成本机 SSH 密钥**（如已有可跳过）：
+   ```bash
+   ssh-keygen -t ed25519 -C "<YOUR_USER>" -f ~/.ssh/id_ed25519
+   ```
+2. **将公钥写入服务器**（在 GCP 网页版 SSH 终端运行，不额外创建多余用户）：
+   ```bash
+   mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo "<你的 id_ed25519.pub 公钥内容>" >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
+   ```
+3. **在本机 `~/.ssh/config` 中配置别名**（避免每次输入 IP 和用户名，且切勿上传到公开仓库）：
+   ```sshconfig
+   Host zzysgcpserver
+       HostName <YOUR_SERVER_IP>
+       User <YOUR_USER>
+       IdentityFile ~/.ssh/id_ed25519
+       ServerAliveInterval 60
+       ServerAliveCountMax 3
+   ```
+4. 配置完成后，在任意终端直接运行即可免密登录：
+   ```bash
+   ssh zzysgcpserver
+   ```
+
+---
+
+## 三、 服务端部署（BBR + Xray VLESS REALITY）
 
 SSH 登录台湾服务器后，按顺序执行以下步骤。
 
@@ -147,7 +173,7 @@ curl -sI --resolve www.asus.com:443:<YOUR_SERVER_IP> https://www.asus.com/ | hea
 
 ---
 
-## 三、 FlClash 配置与多设备同步（Secret Gist）
+## 四、 FlClash 配置与多设备同步（Secret Gist）
 
 ### 1. FlClash 完整分流配置模板（`gcp-tw.yaml`）
 
@@ -356,7 +382,7 @@ rules:
 
 ---
 
-## 四、 常用维护命令
+## 五、 常用维护命令
 
 ```bash
 # 查看 Xray 运行状态与日志（服务端）
