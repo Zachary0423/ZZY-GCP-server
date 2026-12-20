@@ -277,7 +277,7 @@ rule-providers:
     behavior: domain
     format: mrs
     proxy: DIRECT
-    url: "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/private.mrs"
+    url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/private.mrs"
     path: ./ruleset/private-domain.mrs
     interval: 86400
 
@@ -286,7 +286,7 @@ rule-providers:
     behavior: ipcidr
     format: mrs
     proxy: DIRECT
-    url: "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/private.mrs"
+    url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/private.mrs"
     path: ./ruleset/private-ip.mrs
     interval: 86400
 
@@ -295,7 +295,7 @@ rule-providers:
     behavior: domain
     format: mrs
     proxy: DIRECT
-    url: "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ai-!cn.mrs"
+    url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ai-!cn.mrs"
     path: ./ruleset/ai-domain.mrs
     interval: 86400
 
@@ -304,7 +304,7 @@ rule-providers:
     behavior: domain
     format: mrs
     proxy: DIRECT
-    url: "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/gfw.mrs"
+    url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/gfw.mrs"
     path: ./ruleset/gfw-domain.mrs
     interval: 86400
 
@@ -313,7 +313,7 @@ rule-providers:
     behavior: domain
     format: mrs
     proxy: DIRECT
-    url: "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/geolocation-!cn.mrs"
+    url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/geolocation-!cn.mrs"
     path: ./ruleset/geolocation-not-cn.mrs
     interval: 86400
 
@@ -322,7 +322,7 @@ rule-providers:
     behavior: domain
     format: mrs
     proxy: DIRECT
-    url: "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/cn.mrs"
+    url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/cn.mrs"
     path: ./ruleset/cn-domain.mrs
     interval: 86400
 
@@ -331,7 +331,7 @@ rule-providers:
     behavior: ipcidr
     format: mrs
     proxy: DIRECT
-    url: "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/cn.mrs"
+    url: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/cn.mrs"
     path: ./ruleset/cn-ip.mrs
     interval: 86400
 
