@@ -382,12 +382,109 @@ rules:
 
 ---
 
-## 五、 常用维护命令
+## 五、 月流量上限自动熔断（防超额扣费）
+
+GCP 按 **UTC 自然月**（北京时间每月 1 号 08:00）统计网卡**总出站流量（TX）**。利用 `vnstat` + `systemd timer` 每 5 分钟检查一次，达到上限（如 `480 GiB`）自动停止代理服务，跨入下月自动恢复（保留 SSH 管理）：
+
+### 1. 安装依赖
 
 ```bash
+sudo apt-get update && sudo apt-get install -y vnstat jq
+sudo systemctl enable --now vnstat
+```
+
+### 2. 创建熔断脚本 `/usr/local/sbin/traffic-guard.sh`
+
+```bash
+cat <<'EOF' | sudo tee /usr/local/sbin/traffic-guard.sh > /dev/null
+#!/usr/bin/env bash
+set -euo pipefail
+
+LIMIT_GIB=480
+LIMIT_BYTES=$((LIMIT_GIB * 1024 * 1024 * 1024))
+STATE_FILE="/var/lib/traffic-guard.tripped"
+SERVICES=("xray" "derper")
+
+IFACE=$(ip -o -4 route show to default | awk '{print $5}' | head -n 1)
+YEAR=$(date -u +%Y)
+MONTH=$(date -u +%-m)
+YM=$(date -u +%Y-%m)
+
+TX_BYTES=$(vnstat -i "$IFACE" --json m 2>/dev/null | jq -r --argjson y "$YEAR" --argjson m "$MONTH" '
+  (.interfaces[0].traffic.month // [] | map(select(.date.year == $y and .date.month == $m)) | .[0].tx) // 0
+')
+TX_GIB=$(awk -v b="$TX_BYTES" 'BEGIN { printf "%.2f", b / 1073741824 }')
+
+if (( TX_BYTES >= LIMIT_BYTES )); then
+  echo "$YM" > "$STATE_FILE"
+  for svc in "${SERVICES[@]}"; do
+    if systemctl is-active --quiet "$svc"; then
+      systemctl stop "$svc"
+      logger -t traffic-guard "LIMIT REACHED (${TX_GIB}/${LIMIT_GIB} GiB on ${IFACE}): stopped ${svc}"
+    fi
+  done
+else
+  if [[ -f "$STATE_FILE" && "$(cat "$STATE_FILE" 2>/dev/null || true)" != "$YM" ]]; then
+    rm -f "$STATE_FILE"
+    for svc in "${SERVICES[@]}"; do
+      if systemctl is-enabled --quiet "$svc" 2>/dev/null && ! systemctl is-active --quiet "$svc"; then
+        systemctl start "$svc"
+        logger -t traffic-guard "NEW MONTH (${YM}): auto-restarted ${svc}"
+      fi
+    done
+  fi
+fi
+EOF
+sudo chmod 755 /usr/local/sbin/traffic-guard.sh
+```
+
+### 3. 配置定时任务（每 5 分钟检查）与快捷查询命令
+
+```bash
+# systemd service & timer
+cat <<'EOF' | sudo tee /etc/systemd/system/traffic-guard.service > /dev/null
+[Unit]
+Description=Monthly Outbound Traffic Cap Guard
+After=network.target vnstat.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/traffic-guard.sh
+EOF
+
+cat <<'EOF' | sudo tee /etc/systemd/system/traffic-guard.timer > /dev/null
+[Unit]
+Description=Run Monthly Outbound Traffic Cap Guard every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Unit=traffic-guard.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now traffic-guard.timer
+```
+
+*(同时可在 `/usr/local/bin/traffic` 放置查询脚本，通过 `ssh zzysgcpserver traffic` 一键查看本月出站流量与熔断状态。)*
+
+---
+
+## 六、 常用维护命令
+
+```bash
+# 本地一键查看本月出站流量与熔断状态
+ssh zzysgcpserver traffic
+
 # 查看 Xray 运行状态与日志（服务端）
 sudo systemctl status xray
 sudo journalctl -u xray -n 50 --no-pager
+
+# 查看流量熔断检查日志（服务端）
+sudo journalctl -u traffic-guard.service -n 20 --no-pager
 
 # 更新云端 Secret Gist 订阅（本地改完 gcp-tw.yaml 后执行，各端 FlClash 点刷新即同步）
 gh gist edit <GIST_ID> gcp-tw.yaml
