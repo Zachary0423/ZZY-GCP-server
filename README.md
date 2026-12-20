@@ -1,4 +1,4 @@
-# ZZY-GCP-Server
+# ZZY-GCP-server
 
 基于 **GCP 台湾节点（`asia-east1`）** 搭建个人 **VLESS + REALITY** 代理服务，并结合 **GitHub Secret Gist** 实现 **FlClash** 全平台多设备订阅同步的极简教程。
 
