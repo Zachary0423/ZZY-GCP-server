@@ -1,6 +1,6 @@
 # ZZY-GCP-server
 
-基于 **GCP 台湾节点（`asia-east1`）** 搭建个人 **VLESS + REALITY** 代理服务，并结合 **GitHub Secret Gist** 实现 **FlClash** 全平台多设备订阅同步的极简教程。
+基于 **GCP 台湾节点（`asia-east1`）** 搭建个人 **VLESS + REALITY** 代理服务、**Tailscale 自建 DERP 中转（纯 IP 自签 + 防白嫖）**，并结合 **GitHub Secret Gist** 实现 **FlClash** 全平台多设备订阅同步的极简教程。
 
 > ⚠️ **安全说明**：本仓库为公开文档，所有 IP、UUID、密钥与订阅地址均已使用占位符代替。请勿将你的真实订阅链接或密钥上传至公开仓库或第三方在线订阅转换站。
 
@@ -35,10 +35,11 @@
    ```bash
    ssh-keygen -t ed25519 -C "<YOUR_USER>" -f ~/.ssh/id_ed25519
    ```
-2. **将公钥写入服务器**（在 GCP 网页版 SSH 终端运行，不额外创建多余用户）：
+2. **将公钥写入服务器**（在 GCP 网页版 SSH 终端运行，不额外创建多余用户；支持多台设备各自用 `>>` 追加）：
    ```bash
    mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo "<你的 id_ed25519.pub 公钥内容>" >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
    ```
+   > **提示**：如果是通过 **GCP 网页控制台（编辑 VM / 元数据 → SSH 密钥）** 粘贴公钥，需把公钥末尾注释改为 `<YOUR_USER>`，否则 GCP 会按末尾注释新建同名 Linux 用户。
 3. **在本机 `~/.ssh/config` 中配置别名**（避免每次输入 IP 和用户名，且切勿上传到公开仓库）：
    ```sshconfig
    Host zzysgcpserver
@@ -469,19 +470,186 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now traffic-guard.timer
 ```
 
-*(同时可在 `/usr/local/bin/traffic` 放置查询脚本，通过 `ssh zzysgcpserver traffic` 一键查看本月出站流量与熔断状态。)*
+*(同时可在 `/usr/local/bin/traffic` 放置查询脚本，通过 `ssh zzysgcpserver traffic` 一键查看本月出站流量、Xray / DERP 运行状态与熔断状态。)*
 
 ---
 
-## 六、 常用维护命令
+## 六、 自建 Tailscale DERP 中转（纯 IP 自签 + 防白嫖）
+
+利用同一台台湾节点搭建轻量级 **Tailscale DERP + STUN** 中转服务，与 Xray（`TCP 443`）零端口冲突，**无需域名**（基于 Tailscale v1.66+ 原生支持的 `sha256-raw` 证书指纹固定），并通过 `-verify-clients` 仅放行自己 Tailnet 内的设备，同时无缝接入第五节的 `480 GiB` 月流量熔断。
+
+### 1. GCP 防火墙放行端口
+
+在 **GCP 控制台 → VPC 网络 → 防火墙 → 创建 VPC 防火墙规则**，新建一条入站规则（目标：`网络中的所有实例`，来源 IPv4：`0.0.0.0/0`）：
+
+- **TCP**：`33445`（自定义高位 DERP HTTPS 端口，避开 Xray 的 `443`）
+- **UDP**：`3478`（STUN 端口，辅助 NAT 穿透建立 P2P 直连）
+
+### 2. 安装并登录 `tailscaled`（防白嫖白名单）
 
 ```bash
-# 本地一键查看本月出站流量与熔断状态
+curl -fsSL https://tailscale.com/install.sh | sudo sh
+sudo systemctl enable --now tailscaled
+# --accept-dns=false 避免 Tailscale 接管服务器本身的 DNS
+sudo tailscale up --accept-dns=false --hostname=zzysgcpserver
+```
+
+打开终端给出的授权链接完成登录，随后在 **Tailscale 控制台 → Machines** 中找到 `zzysgcpserver`，勾选 **Disable key expiry（关闭密钥过期）**，防止 180 天后掉线导致白名单校验失效。
+
+### 3. 在 `e2-micro`（1 GB 内存）上安全编译静态 `derper`
+
+> **Debian 13 / `e2-micro` 避坑**：Debian 13 默认将 `/tmp` 挂载为内存盘（`tmpfs`，约 480 MiB），直接把 Go 缓存放 `/tmp` 会触发 `no space left on device`；且 1 GB 内存直接编译容易 OOM。务必使用 `/var/tmp`（磁盘空间）+ 临时 swap 编译，完成后自动清理：
+
+```bash
+BUILD_DIR="/var/tmp/derper-build"
+cleanup() {
+  sudo /usr/sbin/swapoff /swapfile_build 2>/dev/null || true
+  sudo rm -f /swapfile_build
+  chmod -R u+w "$BUILD_DIR" 2>/dev/null || true
+  rm -rf "$BUILD_DIR"
+}
+trap cleanup EXIT
+
+mkdir -p "$BUILD_DIR"/{gopath,gocache,bin,tmp}
+sudo fallocate -l 1536M /swapfile_build && sudo chmod 600 /swapfile_build
+sudo /usr/sbin/mkswap /swapfile_build >/dev/null && sudo /usr/sbin/swapon /swapfile_build
+
+GO_VER=$(curl -fsSL "https://go.dev/VERSION?m=text" | head -n 1 | tr -d '\r')
+curl -fsSL "https://go.dev/dl/${GO_VER}.linux-amd64.tar.gz" -o "$BUILD_DIR/go.tar.gz"
+tar -C "$BUILD_DIR" -xzf "$BUILD_DIR/go.tar.gz" && rm -f "$BUILD_DIR/go.tar.gz"
+
+CGO_ENABLED=0 GOTOOLCHAIN=auto GOMEMLIMIT=512MiB \
+  TMPDIR="$BUILD_DIR/tmp" GOPATH="$BUILD_DIR/gopath" \
+  GOCACHE="$BUILD_DIR/gocache" GOBIN="$BUILD_DIR/bin" \
+  "$BUILD_DIR/go/bin/go" install -trimpath -ldflags="-s -w" tailscale.com/cmd/derper@latest
+
+sudo install -m 0755 "$BUILD_DIR/bin/derper" /usr/local/bin/derper
+```
+
+### 4. 生成纯 IP 自签证书并提取 `sha256-raw` 指纹
+
+`derper --certmode=manual --hostname=<YOUR_SERVER_IP>` 要求证书文件名与 IP 一致且 SAN 包含该 IP：
+
+```bash
+export DERP_IP="<YOUR_SERVER_IP>"
+sudo mkdir -p /etc/derper/certs
+sudo openssl req -x509 -newkey rsa:4096 -sha256 -days 3650 -nodes \
+  -keyout "/etc/derper/certs/${DERP_IP}.key" \
+  -out "/etc/derper/certs/${DERP_IP}.crt" \
+  -subj "/CN=${DERP_IP}" \
+  -addext "subjectAltName=IP:${DERP_IP}"
+sudo chmod 600 "/etc/derper/certs/${DERP_IP}.key"
+sudo chmod 644 "/etc/derper/certs/${DERP_IP}.crt"
+
+# 提取 sha256-raw 指纹（64 位十六进制）
+sudo openssl x509 -in "/etc/derper/certs/${DERP_IP}.crt" -outform der | sha256sum | awk '{print $1}'
+```
+
+### 5. 配置并启动 `derper.service`
+
+```bash
+cat <<'EOF' | sudo tee /etc/systemd/system/derper.service > /dev/null
+[Unit]
+Description=Tailscale Self-Hosted DERP Server
+After=network-online.target tailscaled.service
+Wants=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/derper -hostname=<YOUR_SERVER_IP> -a=:33445 -http-port=-1 -stun -stun-port=3478 -certmode=manual -certdir=/etc/derper/certs -verify-clients
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now derper
+sudo journalctl -u derper -n 20 --no-pager   # 日志中会自动打印对应的 sha256-raw 指纹
+```
+
+> 服务名与第五节 `traffic-guard.sh` 中的 `SERVICES=("xray" "derper")` 保持一致，月出站达到 `480 GiB` 会自动熔断停止，次月自动恢复。
+
+### 6. 在 Tailscale 控制台配置 `derpMap`
+
+进入 **Tailscale Admin Console → Access Controls (ACL)**，在**最外层大括号 `{ ... }` 内**（与 `"acls"` / `"grants"` 同级）添加：
+
+```json
+	"derpMap": {
+		"OmitDefaultRegions": false,
+		"Regions": {
+			"901": {
+				"RegionID": 901,
+				"RegionCode": "gcp-tw",
+				"RegionName": "GCP Taiwan",
+				"Nodes": [
+					{
+						"Name": "901a",
+						"RegionID": 901,
+						"HostName": "<YOUR_SERVER_IP>",
+						"IPv4": "<YOUR_SERVER_IP>",
+						"DERPPort": 33445,
+						"STUNPort": 3478,
+						"CertName": "sha256-raw:<CERT_SHA256_RAW>"
+					}
+				]
+			}
+		}
+	},
+```
+
+- **默认容灾策略**：`"OmitDefaultRegions": false` 保留官方全部 DERP 作为自动备用（设备正常 UDP 测速时会优先选择延迟最低的 `gcp-tw`，月底熔断停服时自动无感切回官方节点）。
+- **屏蔽欧美远点（可选）**：当设备经 TCP 前置代理导致 UDP STUN 测速不可用时，Tailscale 可能随机抽中欧美/澳洲官方节点。可将 `"OmitDefaultRegions"` 设为 `true`（仅走自建台湾），或在 `"Regions"` 中把除香港（`20`）、新加坡（`3`）、东京（`7`）外的官方 Region ID 设为 `null`。
+
+保存后在服务端执行端到端验收：
+
+```bash
+sudo tailscale debug derp 901   # 验证 DERP TLS 握手、sha256-raw 证书校验与 STUN UDP 3478
+tailscale netcheck              # 确认 gcp-tw 延迟正常且保留官方节点备用
+```
+
+---
+
+## 七、 FlClash 内置 Tailscale 与无 TUN 进阶用法
+
+新版 **FlClash** 已内置 Tailscale 客户端并支持 **前置代理** 与 **入站端口转发**，单软件即可替代「官方 Tailscale + 代理客户端」，避免多 TUN 网卡冲突：
+
+1. **绕过校园网屏蔽 Tailscale 域名**：
+   - 在 FlClash **工具 → Tailscale 设置** 中开启 **前置代理**（选择可用代理分组），Tailscale 控制面即可稳定上线。
+   - **本机作为被控端（入站）**：在 **入站端口** 中按需放行本机服务端口（如 Windows SSH `TCP 22`、远程桌面 RDP `TCP 3389` + `UDP 3389`），**无需开启系统代理或 TUN 虚拟网卡**，外部 Tailscale 设备即可直接连入。
+2. **外网/校园网开 TUN 连不上 Google 的 DNS 避坑**：
+   - 部分机场订阅在 `nameserver-policy` 中将 `+.google.com` 等域名强制绑定到 `https://8.8.8.8/dns-query` 且开启 `respect-rules: true`。当代理组切为 `DIRECT` 且校园防火墙拦截直连 `8.8.8.8:443` 时，会导致开 TUN 后 DNS 解析失败。
+   - 解决：在 FlClash **工具 → DNS** 开启 **覆写 DNS**，清空 `nameserver-policy` 与 `fallback`，将 `nameserver` 设为 `system`（或校园网可直连的 `https://223.5.5.5/dns-query`）。
+3. **不开 TUN / 不开系统代理，直接 SSH 访问其他 Tailscale 设备**：
+   - 只要 FlClash 在运行，其本地混合端口 `127.0.0.1:7890` 即支持转发至内置 Tailscale 网络。在 Windows 本机 `~/.ssh/config` 中追加（利用 Git 自带的 `connect.exe`）：
+     ```sshconfig
+     Host 100.* *.ts.net
+         ProxyCommand C:/PROGRA~1/Git/ucrt64/bin/connect.exe -S 127.0.0.1:7890 %h %p
+         ServerAliveInterval 60
+         ServerAliveCountMax 3
+         StrictHostKeyChecking accept-new
+     ```
+   - 配置后，即使**关闭系统代理与 TUN**，在终端直接 `ssh <USER>@<TAILSCALE_IP>` 即可连通；如需远程桌面（RDP）也可走 SSH 隧道：`ssh -N -L 13389:127.0.0.1:3389 <USER>@<TAILSCALE_IP>` 后连接 `127.0.0.1:13389`。
+
+---
+
+## 八、 常用维护命令
+
+```bash
+# 本地一键查看本月出站流量、Xray / DERP 状态与熔断状态
 ssh zzysgcpserver traffic
 
-# 查看 Xray 运行状态与日志（服务端）
-sudo systemctl status xray
+# 查看 Xray / DERP 运行状态与日志（服务端）
+sudo systemctl status xray derper
 sudo journalctl -u xray -n 50 --no-pager
+sudo journalctl -u derper -n 50 --no-pager
+
+# 端到端诊断自建 DERP 节点与 Tailscale 连接状态（服务端）
+sudo tailscale debug derp 901
+tailscale status
+tailscale netcheck
 
 # 查看流量熔断检查日志（服务端）
 sudo journalctl -u traffic-guard.service -n 20 --no-pager
