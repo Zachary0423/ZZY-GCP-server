@@ -622,16 +622,191 @@ tailscale netcheck              # 确认 gcp-tw 延迟正常且保留官方节�
 2. **外网/校园网开 TUN 连不上 Google 的 DNS 避坑**：
    - 部分机场订阅在 `nameserver-policy` 中将 `+.google.com` 等域名强制绑定到 `https://8.8.8.8/dns-query` 且开启 `respect-rules: true`。当代理组切为 `DIRECT` 且校园防火墙拦截直连 `8.8.8.8:443` 时，会导致开 TUN 后 DNS 解析失败。
    - 解决：在 FlClash **工具 → DNS** 开启 **覆写 DNS**，清空 `nameserver-policy` 与 `fallback`，将 `nameserver` 设为 `system`（或校园网可直连的 `https://223.5.5.5/dns-query`）。
-3. **不开 TUN / 不开系统代理，直接 SSH 访问其他 Tailscale 设备**：
-   - 只要 FlClash 在运行，其本地混合端口 `127.0.0.1:7890` 即支持转发至内置 Tailscale 网络。在 Windows 本机 `~/.ssh/config` 中追加（利用 Git 自带的 `connect.exe`）：
+3. **不开 TUN / 不开系统代理，直接 SSH 免密访问其他 Tailscale 设备**：
+   - 只要 FlClash 在运行，其本地混合端口 `127.0.0.1:7890` 即支持转发至内置 Tailscale 网络。在 Windows 本机 `~/.ssh/config` 中配置别名与代理（利用 Git 自带的 `connect.exe`）：
      ```sshconfig
-     Host 100.* *.ts.net
+     # 示例：为 Tailscale 内的 Windows / Linux 设备配置别名
+     Host <REMOTE_HOST_ALIAS>
+         HostName <TAILSCALE_IP>
+         User <REMOTE_USER>
+         IdentityFile ~/.ssh/id_ed25519
+         ServerAliveInterval 60
+         ServerAliveCountMax 3
+
+     # Tailscale 内网设备（无需开 TUN/系统代理，自动经 FlClash 7890 转发）
+     # 注意：OpenSSH 的 Host 规则只匹配命令行输入的别名，不匹配改写后的 HostName，
+     # 因此自定义别名必须与 100.* *.ts.net 一并列出（或单独写入 ProxyCommand）。
+     Host <REMOTE_HOST_ALIAS> 100.* *.ts.net
          ProxyCommand C:/PROGRA~1/Git/ucrt64/bin/connect.exe -S 127.0.0.1:7890 %h %p
          ServerAliveInterval 60
          ServerAliveCountMax 3
          StrictHostKeyChecking accept-new
      ```
-   - 配置后，即使**关闭系统代理与 TUN**，在终端直接 `ssh <USER>@<TAILSCALE_IP>` 即可连通；如需远程桌面（RDP）也可走 SSH 隧道：`ssh -N -L 13389:127.0.0.1:3389 <USER>@<TAILSCALE_IP>` 后连接 `127.0.0.1:13389`。
+   - **Windows 被控端开启 OpenSSH 免密登录（避开管理员路径与 UTF-8 BOM 两个经典坑）**：
+     - 当被控端 Windows 账户属于本地 `Administrators` 组时，OpenSSH 默认校验 `C:\ProgramData\ssh\administrators_authorized_keys`（而非用户目录下的 `authorized_keys`），且该文件 ACL 必须禁用继承并仅授权 `SYSTEM` 与 `Administrators`；
+     - Windows PowerShell 5.1 写入公钥必须加 `-Encoding ascii`，避免写入 UTF-8 BOM 导致密钥认证失败。
+     - 在被控端以 **管理员身份打开 PowerShell** 执行一次（确保 `sshd` 服务已启动、防火墙放行 `TCP 22`，且 FlClash Tailscale 入站放行 `TCP 22`）：
+       ```powershell
+       $pub = "<控制端的 id_ed25519.pub 公钥内容>"
+       # 1) 写入管理员专用路径并用通用 SID 设严格权限（纯 ASCII 防 BOM）
+       $adminFile = "C:\ProgramData\ssh\administrators_authorized_keys"
+       Add-Content -Path $adminFile -Value $pub -Encoding ascii
+       icacls $adminFile /inheritance:r /grant "*S-1-5-32-544:F" /grant "*S-1-5-18:F"
+       # 2) 同时写入当前用户目录备用
+       New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.ssh" | Out-Null
+       Add-Content -Path "$env:USERPROFILE\.ssh\authorized_keys" -Value $pub -Encoding ascii
+       ```
+   - 配置完成后，即使**关闭系统代理与 TUN**，在终端直接 `ssh <REMOTE_HOST_ALIAS>` 或 `ssh <REMOTE_USER>@<TAILSCALE_IP>` 即可免密登录。
+
+4. **不开 TUN 通过 SSH 隧道 + 1Remote 一键连接 Windows 远程桌面（RDP）**：
+   - **核心避坑（为什么不能填 `127.0.0.1`）**：
+     - Windows 远程桌面客户端（`mstsc` 及 1Remote 底层 RDP 控件）不支持原生 SOCKS5 代理，且对 `127.0.0.1` 做了本地回环硬拦截——即使端口映射为 `127.0.0.1:13389`，也会直接报错：**「计算机无法连接到远程计算机上的另一个控制台会话，原因是你正在运行一个控制台会话」**。
+     - **解法**：将本地隧道绑定地址改为 **`127.0.0.2`**（同属 `127.0.0.0/8` 回环段，但不会触发 Windows RDP 的 `127.0.0.1` 回环检测）：
+       ```powershell
+       ssh -N -L 127.0.0.2:13389:127.0.0.1:3389 <REMOTE_HOST_ALIAS>
+       ```
+       随后在 `mstsc` 或 1Remote 中连接 **`127.0.0.2:13389`** 即可直达远端桌面。
+   - **1Remote 一键自动启停隧道脚本（无需手动开终端）**：
+     1. 在控制端 `%USERPROFILE%\.ssh\scripts\` 目录下创建 `rdp-tunnel-start.ps1`（使用纯 .NET 端口检测，首次建连约 1 秒、复用约 0.3 秒，后台静默运行）：
+        ```powershell
+        param(
+            [Parameter(Mandatory = $true)]
+            [string]$HostAlias,
+            [string]$LocalAddress = '127.0.0.2',
+            [int]$LocalPort = 13389,
+            [int]$RemotePort = 3389,
+            [int]$TimeoutSec = 15
+        )
+
+        $ErrorActionPreference = 'Stop'
+        $pidFile = Join-Path $env:TEMP ("1remote-rdp-tunnel-{0}-{1}.pid" -f $HostAlias, $LocalPort)
+
+        function Test-LocalPortListening([string]$Addr, [int]$Port) {
+            $listeners = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
+            foreach ($ep in $listeners) {
+                if ($ep.Port -eq $Port) {
+                    $a = $ep.Address.ToString()
+                    if ($a -eq $Addr -or $a -eq '0.0.0.0' -or $a -eq '::') { return $true }
+                }
+            }
+            return $false
+        }
+
+        if (Test-Path -LiteralPath $pidFile) {
+            $oldPidRaw = (Get-Content -LiteralPath $pidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+            $oldPid = 0
+            if ([int]::TryParse($oldPidRaw, [ref]$oldPid)) {
+                $oldProc = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
+                if ($oldProc -and $oldProc.ProcessName -eq 'ssh' -and (Test-LocalPortListening -Addr $LocalAddress -Port $LocalPort)) {
+                    exit 0
+                }
+                if ($oldProc -and $oldProc.ProcessName -eq 'ssh') {
+                    Stop-Process -Id $oldPid -Force -ErrorAction SilentlyContinue
+                }
+            }
+            Remove-Item -LiteralPath $pidFile -Force -ErrorAction SilentlyContinue
+        }
+
+        if (Test-LocalPortListening -Addr $LocalAddress -Port $LocalPort) {
+            $existing = Get-NetTCPConnection -LocalAddress $LocalAddress -LocalPort $LocalPort -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($existing) {
+                $ep = Get-Process -Id $existing.OwningProcess -ErrorAction SilentlyContinue
+                if ($ep -and $ep.ProcessName -eq 'ssh') {
+                    $ep.Id | Set-Content -LiteralPath $pidFile -Encoding ascii
+                    exit 0
+                }
+                Write-Error "Local endpoint ${LocalAddress}:${LocalPort} is already in use."
+                exit 2
+            }
+        }
+
+        $sshExe = (Get-Command ssh.exe -ErrorAction Stop).Source
+        $sshArgs = @(
+            '-N', '-o', 'BatchMode=yes', '-o', 'ExitOnForwardFailure=yes',
+            '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3', '-o', 'ConnectTimeout=10',
+            '-L', ("{0}:{1}:127.0.0.1:{2}" -f $LocalAddress, $LocalPort, $RemotePort),
+            $HostAlias
+        )
+        $proc = Start-Process -FilePath $sshExe -ArgumentList $sshArgs -WindowStyle Hidden -PassThru
+        $proc.Id | Set-Content -LiteralPath $pidFile -Encoding ascii
+
+        $deadline = (Get-Date).AddSeconds($TimeoutSec)
+        while ((Get-Date) -lt $deadline) {
+            if ($proc.HasExited) {
+                Remove-Item -LiteralPath $pidFile -Force -ErrorAction SilentlyContinue
+                Write-Error "SSH tunnel to $HostAlias exited early with code $($proc.ExitCode)."
+                exit 1
+            }
+            if (Test-LocalPortListening -Addr $LocalAddress -Port $LocalPort) { exit 0 }
+            Start-Sleep -Milliseconds 100
+        }
+
+        if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+        Remove-Item -LiteralPath $pidFile -Force -ErrorAction SilentlyContinue
+        Write-Error "Timed out waiting for SSH tunnel on ${LocalAddress}:${LocalPort}."
+        exit 1
+        ```
+     2. 同目录创建 `rdp-tunnel-stop.ps1`（断开会话时自动回收隧道进程）：
+        ```powershell
+        param(
+            [Parameter(Mandatory = $true)]
+            [string]$HostAlias,
+            [string]$LocalAddress = '127.0.0.2',
+            [int]$LocalPort = 13389
+        )
+
+        $ErrorActionPreference = 'SilentlyContinue'
+        $pidFile = Join-Path $env:TEMP ("1remote-rdp-tunnel-{0}-{1}.pid" -f $HostAlias, $LocalPort)
+
+        function Test-LocalPortListening([int]$Port) {
+            $listeners = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
+            foreach ($ep in $listeners) { if ($ep.Port -eq $Port) { return $true } }
+            return $false
+        }
+
+        if (Test-Path -LiteralPath $pidFile) {
+            $pidRaw = (Get-Content -LiteralPath $pidFile | Select-Object -First 1)
+            $targetPid = 0
+            if ([int]::TryParse($pidRaw, [ref]$targetPid)) {
+                $p = Get-Process -Id $targetPid
+                if ($p -and $p.ProcessName -eq 'ssh') { Stop-Process -Id $targetPid -Force }
+            }
+            Remove-Item -LiteralPath $pidFile -Force
+        }
+
+        if (Test-LocalPortListening -Port $LocalPort) {
+            Start-Sleep -Milliseconds 150
+            if (Test-LocalPortListening -Port $LocalPort) {
+                $conns = Get-NetTCPConnection -LocalPort $LocalPort -State Listen
+                foreach ($c in $conns) {
+                    if ($c.LocalAddress -in @($LocalAddress, '127.0.0.1')) {
+                        $p = Get-Process -Id $c.OwningProcess
+                        if ($p -and $p.ProcessName -eq 'ssh') { Stop-Process -Id $c.OwningProcess -Force }
+                    }
+                }
+            }
+        }
+        exit 0
+        ```
+     3. 同目录创建两个 `.cmd` 入口供 1Remote 直接调用（将 `<REMOTE_HOST_ALIAS>` 替换为 `~/.ssh/config` 中的实际别名；多台设备可分别分配不同本地端口如 `13389` / `13390`）：
+        - `rdp-<alias>-start.cmd`：
+          ```bat
+          @echo off
+          powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "%~dp0rdp-tunnel-start.ps1" -HostAlias <REMOTE_HOST_ALIAS> -LocalPort 13389
+          exit /b %ERRORLEVEL%
+          ```
+        - `rdp-<alias>-stop.cmd`：
+          ```bat
+          @echo off
+          powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "%~dp0rdp-tunnel-stop.ps1" -HostAlias <REMOTE_HOST_ALIAS> -LocalPort 13389
+          exit /b %ERRORLEVEL%
+          ```
+     4. **1Remote RDP 会话配置要点**：
+        - **地址**：`127.0.0.2`，**端口**：`13389`
+        - **会话连接前运行脚本**：填入 `rdp-<alias>-start.cmd` 完整路径（可勾选「隐藏脚本运行窗口」）
+        - **会话关闭后运行脚本**（可选）：填入 `rdp-<alias>-stop.cmd` 完整路径
+        - **⚠️ 关键避坑**：务必**取消勾选「地址可用性检测 → 连接前检测地址是否可用」**！否则 1Remote 会在前置脚本运行之前先检测 `127.0.0.2:13389`，隧道尚未建立导致直接报错拦截、前置脚本根本不会被执行。
+        - **账号登录提示**：Windows 开启 NLA 时，微软账号需填写账户密码（非本机 PIN），必要时用户名写成 `MicrosoftAccount\<你的邮箱>`；被控端需已开启系统远程桌面（`TermService` 监听 `3389`）。
 
 ---
 
