@@ -246,7 +246,7 @@ sudo ss -ulnp | grep 8443
 
 ### 1. FlClash 完整分流配置模板（`gcp-tw.yaml`）
 
-替换 `<YOUR_SERVER_IP>`、`<UUID>`、`<PUBLIC_KEY>`、`<SHORT_ID>`、`<HY2_PASSWORD>`、`<HY2_CERT_SHA256>` 后即可使用。通过 **`hidden: true` 的隐藏 `自动选择`（`fallback`）子组**，既保持代理界面精简、又保留 `节点选择` 中的 `DIRECT`（适合港澳/直连外网场景随时切直连，同时 `AI 服务` 仍独立走台湾 GCP）：在允许 UDP 的网络优先走 `GCP-TW-Hysteria2` 抗高丢包，在屏蔽 UDP 的校园网自动回退到 `GCP-TW-Reality (TCP 443)`；内置 MetaCubeX 官方 `mrs` 规则集，实现**国内直连 / 海外及 AI 走台湾 / Tailscale 内网直连**：
+替换 `<YOUR_SERVER_IP>`、`<UUID>`、`<PUBLIC_KEY>`、`<SHORT_ID>`、`<HY2_PASSWORD>`、`<HY2_CERT_SHA256>` 后即可使用。通过 **`自动选择`（`fallback`）策略组**，在允许 UDP 的网络优先走 `GCP-TW-Hysteria2` 抗高丢包，在屏蔽 UDP 的校园网自动回退到 `GCP-TW-Reality (TCP 443)`，同时保留 `节点选择` 中的 `DIRECT`（适合港澳/直连外网场景随时切直连，且 `AI 服务` 仍独立走台湾 GCP）；内置 MetaCubeX 官方 `mrs` 规则集，实现**国内直连 / 海外及 AI 走台湾 / Tailscale 内网直连**：
 
 ```yaml
 mixed-port: 7890
@@ -342,7 +342,6 @@ proxy-groups:
 
   - name: "自动选择"
     type: fallback
-    hidden: true
     url: http://cp.cloudflare.com/generate_204
     interval: 120
     proxies:
