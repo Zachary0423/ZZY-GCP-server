@@ -1,8 +1,18 @@
 # ZZY-GCP-server
 
-基于 **GCP 台湾节点（`asia-east1`）** 搭建个人 **VLESS + REALITY** 代理服务、**Tailscale 自建 DERP 中转（纯 IP 自签 + 防白嫖）**，并结合 **GitHub Secret Gist** 实现 **FlClash** 全平台多设备订阅同步的极简教程。
+基于 **GCP 台湾节点（`asia-east1`）** 搭建个人 **VLESS + REALITY** 代理服务，配合 **`vnstat` + `systemd timer` 月流量上限自动熔断**，并结合 **GitHub Secret Gist** 实现 **FlClash** 全平台多设备订阅同步的极简教程。
 
 > ⚠️ **安全说明**：本仓库为公开文档，所有 IP、UUID、密钥与订阅地址均已使用占位符代替。请勿将你的真实订阅链接或密钥上传至公开仓库或第三方在线订阅转换站。
+
+### 现有服务端运行组件一览
+
+| 组件 / 服务 | 端口 / 触发方式 | 作用说明 |
+| :--- | :--- | :--- |
+| **`xray.service`** | `TCP 443` | Xray `v26.6.27` 核心，提供 VLESS + REALITY 代理（已关闭访问明细日志） |
+| **`vnstat.service`** | 常驻守护进程 | 持续统计默认网卡出/入站流量，供月流量查询与熔断判断使用 |
+| **`traffic-guard.timer`** / **`.service`** | 每 5 分钟触发 | 检查当月 UTC 出站流量，达 `480 GiB` 自动停止 `xray`，跨月自动恢复 |
+| **`/usr/local/bin/traffic`** | 手动命令 | 支持 `ssh zzy-gcp-server traffic` 一键查看本月流量、Xray 状态与熔断状态 |
+| **`sshd` + BBR (`fq`)** | `TCP 22` | 仅允许 SSH 公钥认证管理服务器；内核开启 TCP BBR 拥塞控制 |
 
 ---
 
@@ -42,16 +52,17 @@
    > **提示**：如果是通过 **GCP 网页控制台（编辑 VM / 元数据 → SSH 密钥）** 粘贴公钥，需把公钥末尾注释改为 `<YOUR_USER>`，否则 GCP 会按末尾注释新建同名 Linux 用户。
 3. **在本机 `~/.ssh/config` 中配置别名**（避免每次输入 IP 和用户名，且切勿上传到公开仓库）：
    ```sshconfig
-   Host zzysgcpserver
+   Host zzy-gcp-server
        HostName <YOUR_SERVER_IP>
        User <YOUR_USER>
        IdentityFile ~/.ssh/id_ed25519
+       IdentitiesOnly yes
        ServerAliveInterval 60
        ServerAliveCountMax 3
    ```
 4. 配置完成后，在任意终端直接运行即可免密登录：
    ```bash
-   ssh zzysgcpserver
+   ssh zzy-gcp-server
    ```
 
 ---
@@ -90,12 +101,13 @@ openssl rand -hex 8    # -> <SHORT_ID>
 
 ### 4. 写入配置 `/usr/local/etc/xray/config.json`
 
-伪装目标（`target` / `serverNames`）建议选择**台湾周边低延迟、支持 TLS 1.3 + HTTP/2、国内可直连且非烂大街**的正规域名（如 `www.asus.com`）：
+伪装目标（`target` / `serverNames`）建议选择**台湾周边低延迟、支持 TLS 1.3 + HTTP/2、国内可直连且非烂大街**的正规域名（如 `www.asus.com`），同时设置 `"access": "none"` 关闭每次连接的访问日志，降低 `journald` 内存与磁盘写入开销：
 
 ```json
 {
   "log": {
-    "loglevel": "warning"
+    "loglevel": "warning",
+    "access": "none"
   },
   "inbounds": [
     {
@@ -404,7 +416,7 @@ set -euo pipefail
 LIMIT_GIB=480
 LIMIT_BYTES=$((LIMIT_GIB * 1024 * 1024 * 1024))
 STATE_FILE="/var/lib/traffic-guard.tripped"
-SERVICES=("xray" "derper")
+SERVICES=("xray")
 
 IFACE=$(ip -o -4 route show to default | awk '{print $5}' | head -n 1)
 YEAR=$(date -u +%Y)
@@ -421,31 +433,38 @@ if (( TX_BYTES >= LIMIT_BYTES )); then
   for svc in "${SERVICES[@]}"; do
     if systemctl is-active --quiet "$svc"; then
       systemctl stop "$svc"
-      logger -t traffic-guard "LIMIT REACHED (${TX_GIB}/${LIMIT_GIB} GiB on ${IFACE}): stopped ${svc}"
+      logger -t traffic-guard "LIMIT REACHED (${TX_GIB} GiB >= ${LIMIT_GIB} GiB on ${IFACE} for ${YM}): stopped ${svc}"
+      echo "TRIPPED: stopped ${svc} (${TX_GIB}/${LIMIT_GIB} GiB)"
     fi
   done
 else
-  if [[ -f "$STATE_FILE" && "$(cat "$STATE_FILE" 2>/dev/null || true)" != "$YM" ]]; then
-    rm -f "$STATE_FILE"
-    for svc in "${SERVICES[@]}"; do
-      if systemctl is-enabled --quiet "$svc" 2>/dev/null && ! systemctl is-active --quiet "$svc"; then
-        systemctl start "$svc"
-        logger -t traffic-guard "NEW MONTH (${YM}): auto-restarted ${svc}"
-      fi
-    done
+  # 若上个月曾触发过熔断，跨入新 UTC 月份后自动恢复服务
+  if [[ -f "$STATE_FILE" ]]; then
+    TRIPPED_YM=$(cat "$STATE_FILE" 2>/dev/null || true)
+    if [[ "$TRIPPED_YM" != "$YM" ]]; then
+      rm -f "$STATE_FILE"
+      for svc in "${SERVICES[@]}"; do
+        if systemctl is-enabled --quiet "$svc" 2>/dev/null && ! systemctl is-active --quiet "$svc"; then
+          systemctl start "$svc"
+          logger -t traffic-guard "NEW MONTH (${YM}): auto-restarted ${svc} after ${TRIPPED_YM} cap"
+          echo "RESTORED: started ${svc} for new month ${YM}"
+        fi
+      done
+    fi
   fi
+  echo "OK: ${YM} TX ${TX_GIB} / ${LIMIT_GIB} GiB on ${IFACE}"
 fi
 EOF
 sudo chmod 755 /usr/local/sbin/traffic-guard.sh
 ```
 
-### 3. 配置定时任务（每 5 分钟检查）与快捷查询命令
+### 3. 配置定时任务（每 5 分钟检查）
 
 ```bash
 # systemd service & timer
 cat <<'EOF' | sudo tee /etc/systemd/system/traffic-guard.service > /dev/null
 [Unit]
-Description=Monthly Outbound Traffic Cap Guard
+Description=Monthly Outbound Traffic Cap Guard (480 GiB)
 After=network.target vnstat.service
 
 [Service]
@@ -470,149 +489,47 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now traffic-guard.timer
 ```
 
-*(同时可在 `/usr/local/bin/traffic` 放置查询脚本，通过 `ssh zzysgcpserver traffic` 一键查看本月出站流量、Xray / DERP 运行状态与熔断状态。)*
-
----
-
-## 六、 自建 Tailscale DERP 中转（纯 IP 自签 + 防白嫖）
-
-利用同一台台湾节点搭建轻量级 **Tailscale DERP + STUN** 中转服务，与 Xray（`TCP 443`）零端口冲突，**无需域名**（基于 Tailscale v1.66+ 原生支持的 `sha256-raw` 证书指纹固定），并通过 `-verify-clients` 仅放行自己 Tailnet 内的设备，同时无缝接入第五节的 `480 GiB` 月流量熔断。
-
-### 1. GCP 防火墙放行端口
-
-在 **GCP 控制台 → VPC 网络 → 防火墙 → 创建 VPC 防火墙规则**，新建一条入站规则（目标：`网络中的所有实例`，来源 IPv4：`0.0.0.0/0`）：
-
-- **TCP**：`33445`（自定义高位 DERP HTTPS 端口，避开 Xray 的 `443`）
-- **UDP**：`3478`（STUN 端口，辅助 NAT 穿透建立 P2P 直连）
-
-### 2. 安装并登录 `tailscaled`（防白嫖白名单）
+### 4. 创建一键流量查询命令 `/usr/local/bin/traffic`
 
 ```bash
-curl -fsSL https://tailscale.com/install.sh | sudo sh
-sudo systemctl enable --now tailscaled
-# --accept-dns=false 避免 Tailscale 接管服务器本身的 DNS
-sudo tailscale up --accept-dns=false --hostname=zzysgcpserver
-```
+cat <<'EOF' | sudo tee /usr/local/bin/traffic > /dev/null
+#!/usr/bin/env bash
+set -euo pipefail
 
-打开终端给出的授权链接完成登录，随后在 **Tailscale 控制台 → Machines** 中找到 `zzysgcpserver`，勾选 **Disable key expiry（关闭密钥过期）**，防止 180 天后掉线导致白名单校验失效。
+LIMIT_GIB=480
+IFACE=$(ip -o -4 route show to default | awk '{print $5}' | head -n 1)
+YEAR=$(date -u +%Y)
+MONTH=$(date -u +%-m)
+YM=$(date -u +%Y-%m)
 
-### 3. 在 `e2-micro`（1 GB 内存）上安全编译静态 `derper`
+TX_BYTES=$(vnstat -i "$IFACE" --json m 2>/dev/null | jq -r --argjson y "$YEAR" --argjson m "$MONTH" '
+  (.interfaces[0].traffic.month // [] | map(select(.date.year == $y and .date.month == $m)) | .[0].tx) // 0
+')
+RX_BYTES=$(vnstat -i "$IFACE" --json m 2>/dev/null | jq -r --argjson y "$YEAR" --argjson m "$MONTH" '
+  (.interfaces[0].traffic.month // [] | map(select(.date.year == $y and .date.month == $m)) | .[0].rx) // 0
+')
+TX_GIB=$(awk -v b="$TX_BYTES" 'BEGIN { printf "%.2f", b / 1073741824 }')
+RX_GIB=$(awk -v b="$RX_BYTES" 'BEGIN { printf "%.2f", b / 1073741824 }')
+PCT=$(awk -v b="$TX_BYTES" -v l="$LIMIT_GIB" 'BEGIN { printf "%.1f", (b / (l * 1073741824)) * 100 }')
 
-> **Debian 13 / `e2-micro` 避坑**：Debian 13 默认将 `/tmp` 挂载为内存盘（`tmpfs`，约 480 MiB），直接把 Go 缓存放 `/tmp` 会触发 `no space left on device`；且 1 GB 内存直接编译容易 OOM。务必使用 `/var/tmp`（磁盘空间）+ 临时 swap 编译，完成后自动清理：
-
-```bash
-BUILD_DIR="/var/tmp/derper-build"
-cleanup() {
-  sudo /usr/sbin/swapoff /swapfile_build 2>/dev/null || true
-  sudo rm -f /swapfile_build
-  chmod -R u+w "$BUILD_DIR" 2>/dev/null || true
-  rm -rf "$BUILD_DIR"
-}
-trap cleanup EXIT
-
-mkdir -p "$BUILD_DIR"/{gopath,gocache,bin,tmp}
-sudo fallocate -l 1536M /swapfile_build && sudo chmod 600 /swapfile_build
-sudo /usr/sbin/mkswap /swapfile_build >/dev/null && sudo /usr/sbin/swapon /swapfile_build
-
-GO_VER=$(curl -fsSL "https://go.dev/VERSION?m=text" | head -n 1 | tr -d '\r')
-curl -fsSL "https://go.dev/dl/${GO_VER}.linux-amd64.tar.gz" -o "$BUILD_DIR/go.tar.gz"
-tar -C "$BUILD_DIR" -xzf "$BUILD_DIR/go.tar.gz" && rm -f "$BUILD_DIR/go.tar.gz"
-
-CGO_ENABLED=0 GOTOOLCHAIN=auto GOMEMLIMIT=512MiB \
-  TMPDIR="$BUILD_DIR/tmp" GOPATH="$BUILD_DIR/gopath" \
-  GOCACHE="$BUILD_DIR/gocache" GOBIN="$BUILD_DIR/bin" \
-  "$BUILD_DIR/go/bin/go" install -trimpath -ldflags="-s -w" tailscale.com/cmd/derper@latest
-
-sudo install -m 0755 "$BUILD_DIR/bin/derper" /usr/local/bin/derper
-```
-
-### 4. 生成纯 IP 自签证书并提取 `sha256-raw` 指纹
-
-`derper --certmode=manual --hostname=<YOUR_SERVER_IP>` 要求证书文件名与 IP 一致且 SAN 包含该 IP：
-
-```bash
-export DERP_IP="<YOUR_SERVER_IP>"
-sudo mkdir -p /etc/derper/certs
-sudo openssl req -x509 -newkey rsa:4096 -sha256 -days 3650 -nodes \
-  -keyout "/etc/derper/certs/${DERP_IP}.key" \
-  -out "/etc/derper/certs/${DERP_IP}.crt" \
-  -subj "/CN=${DERP_IP}" \
-  -addext "subjectAltName=IP:${DERP_IP}"
-sudo chmod 600 "/etc/derper/certs/${DERP_IP}.key"
-sudo chmod 644 "/etc/derper/certs/${DERP_IP}.crt"
-
-# 提取 sha256-raw 指纹（64 位十六进制）
-sudo openssl x509 -in "/etc/derper/certs/${DERP_IP}.crt" -outform der | sha256sum | awk '{print $1}'
-```
-
-### 5. 配置并启动 `derper.service`
-
-```bash
-cat <<'EOF' | sudo tee /etc/systemd/system/derper.service > /dev/null
-[Unit]
-Description=Tailscale Self-Hosted DERP Server
-After=network-online.target tailscaled.service
-Wants=network-online.target tailscaled.service
-
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/derper -hostname=<YOUR_SERVER_IP> -a=:33445 -http-port=-1 -stun -stun-port=3478 -certmode=manual -certdir=/etc/derper/certs -verify-clients
-Restart=on-failure
-RestartSec=5
-LimitNOFILE=65536
-
-[Install]
-WantedBy=multi-user.target
+echo "=== GCP 台湾服务器月流量统计 (${YM} UTC, 网卡 ${IFACE}) ==="
+echo "出站 (计费 TX): ${TX_GIB} GiB / ${LIMIT_GIB} GiB (${PCT}%)"
+echo "入站 (免费 RX): ${RX_GIB} GiB"
+echo "Xray 状态:      $(systemctl is-active xray 2>/dev/null || echo inactive)"
+if [[ -f /var/lib/traffic-guard.tripped ]]; then
+  echo "熔断状态:       已触发 ($(cat /var/lib/traffic-guard.tripped))"
+else
+  echo "熔断状态:       正常未触发"
+fi
 EOF
-
-sudo systemctl daemon-reload
-sudo systemctl enable --now derper
-sudo journalctl -u derper -n 20 --no-pager   # 日志中会自动打印对应的 sha256-raw 指纹
+sudo chmod 755 /usr/local/bin/traffic
 ```
 
-> 服务名与第五节 `traffic-guard.sh` 中的 `SERVICES=("xray" "derper")` 保持一致，月出站达到 `480 GiB` 会自动熔断停止，次月自动恢复。
-
-### 6. 在 Tailscale 控制台配置 `derpMap`
-
-进入 **Tailscale Admin Console → Access Controls (ACL)**，在**最外层大括号 `{ ... }` 内**（与 `"acls"` / `"grants"` 同级）添加：
-
-```json
-	"derpMap": {
-		"OmitDefaultRegions": false,
-		"Regions": {
-			"901": {
-				"RegionID": 901,
-				"RegionCode": "gcp-tw",
-				"RegionName": "GCP Taiwan",
-				"Nodes": [
-					{
-						"Name": "901a",
-						"RegionID": 901,
-						"HostName": "<YOUR_SERVER_IP>",
-						"IPv4": "<YOUR_SERVER_IP>",
-						"DERPPort": 33445,
-						"STUNPort": 3478,
-						"CertName": "sha256-raw:<CERT_SHA256_RAW>"
-					}
-				]
-			}
-		}
-	},
-```
-
-- **默认容灾策略**：`"OmitDefaultRegions": false` 保留官方全部 DERP 作为自动备用（设备正常 UDP 测速时会优先选择延迟最低的 `gcp-tw`，月底熔断停服时自动无感切回官方节点）。
-- **屏蔽欧美远点（可选）**：当设备经 TCP 前置代理导致 UDP STUN 测速不可用时，Tailscale 可能随机抽中欧美/澳洲官方节点。可将 `"OmitDefaultRegions"` 设为 `true`（仅走自建台湾），或在 `"Regions"` 中把除香港（`20`）、新加坡（`3`）、东京（`7`）外的官方 Region ID 设为 `null`。
-
-保存后在服务端执行端到端验收：
-
-```bash
-sudo tailscale debug derp 901   # 验证 DERP TLS 握手、sha256-raw 证书校验与 STUN UDP 3478
-tailscale netcheck              # 确认 gcp-tw 延迟正常且保留官方节点备用
-```
+配置完成后，在本地终端执行 `ssh zzy-gcp-server traffic` 即可一键查看本月出站流量、Xray 状态与熔断状态。
 
 ---
 
-## 七、 FlClash 内置 Tailscale 与无 TUN 进阶用法
+## 六、 FlClash 内置 Tailscale 与无 TUN 进阶用法
 
 新版 **FlClash** 已内置 Tailscale 客户端并支持 **前置代理** 与 **入站端口转发**，单软件即可替代「官方 Tailscale + 代理客户端」，避免多 TUN 网卡冲突：
 
@@ -810,24 +727,22 @@ tailscale netcheck              # 确认 gcp-tw 延迟正常且保留官方节�
 
 ---
 
-## 八、 常用维护命令
+## 七、 常用维护命令
 
 ```bash
-# 本地一键查看本月出站流量、Xray / DERP 状态与熔断状态
-ssh zzysgcpserver traffic
+# 本地一键查看本月出站流量、Xray 状态与熔断状态
+ssh zzy-gcp-server traffic
 
-# 查看 Xray / DERP 运行状态与日志（服务端）
-sudo systemctl status xray derper
+# 查看 Xray / vnstat / 熔断定时器运行状态与日志（服务端）
+sudo systemctl status xray vnstat traffic-guard.timer
 sudo journalctl -u xray -n 50 --no-pager
-sudo journalctl -u derper -n 50 --no-pager
-
-# 端到端诊断自建 DERP 节点与 Tailscale 连接状态（服务端）
-sudo tailscale debug derp 901
-tailscale status
-tailscale netcheck
 
 # 查看流量熔断检查日志（服务端）
 sudo journalctl -u traffic-guard.service -n 20 --no-pager
+
+# 查看逐日 / 逐月网卡流量明细（服务端）
+vnstat -d 7
+vnstat -m
 
 # 更新云端 Secret Gist 订阅（本地改完 gcp-tw.yaml 后执行，各端 FlClash 点刷新即同步）
 gh gist edit <GIST_ID> gcp-tw.yaml
