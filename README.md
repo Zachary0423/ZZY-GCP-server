@@ -1,6 +1,6 @@
 # ZZY-GCP-server
 
-基于 **GCP 台湾节点（`asia-east1`）** 搭建个人 **VLESS + REALITY** 代理服务，配合 **`vnstat` + `systemd timer` 月流量上限自动熔断**，并结合 **GitHub Secret Gist** 实现 **FlClash** 全平台多设备订阅同步的极简教程。
+基于 **GCP 台湾节点（`asia-east1`）** 搭建个人 **VLESS + REALITY（TCP 443）+ Hysteria2（UDP 8443）双协议共存** 代理服务，配合 **`vnstat` + `systemd timer` 月流量上限自动熔断**，并结合 **GitHub Secret Gist** 实现 **FlClash** 全平台多设备订阅同步与自动回退的极简教程。
 
 > ⚠️ **安全说明**：本仓库为公开文档，所有 IP、UUID、密钥与订阅地址均已使用占位符代替。请勿将你的真实订阅链接或密钥上传至公开仓库或第三方在线订阅转换站。
 
@@ -8,11 +8,12 @@
 
 | 组件 / 服务 | 端口 / 触发方式 | 作用说明 |
 | :--- | :--- | :--- |
-| **`xray.service`** | `TCP 443` | Xray `v26.6.27` 核心，提供 VLESS + REALITY 代理（已关闭访问明细日志） |
+| **`xray.service`** | `TCP 443` | Xray `v26.6.27` 核心，提供 VLESS + REALITY 代理（已关闭访问明细日志），校园网等封 UDP 环境下作为高兼容主/备线路 |
+| **`hysteria-server.service`** | `UDP 8443` | Hysteria2 核心（ECDSA 自签证书指纹固定 + `www.asus.com` 伪装），利用 Brutal 拥塞控制应对晚高峰高丢包链路 |
 | **`vnstat.service`** | 常驻守护进程 | 持续统计默认网卡出/入站流量，供月流量查询与熔断判断使用 |
-| **`traffic-guard.timer`** / **`.service`** | 每 5 分钟触发 | 检查当月 UTC 出站流量，达 `480 GiB` 自动停止 `xray`，跨月自动恢复 |
-| **`/usr/local/bin/traffic`** | 手动命令 | 支持 `ssh zzy-gcp-server traffic` 一键查看本月流量、Xray 状态与熔断状态 |
-| **`sshd` + BBR (`fq`)** | `TCP 22` | 仅允许 SSH 公钥认证管理服务器；内核开启 TCP BBR 拥塞控制 |
+| **`traffic-guard.timer`** / **`.service`** | 每 5 分钟触发 | 检查当月 UTC 出站流量，达 `480 GiB` 自动停止 `xray` 与 `hysteria-server`，跨月自动恢复 |
+| **`/usr/local/bin/traffic`** | 手动命令 | 支持 `ssh zzy-gcp-server traffic` 一键查看本月流量、Xray / Hysteria2 状态与熔断状态 |
+| **`sshd` + BBR (`fq`)** | `TCP 22` | 仅允许 SSH 公钥认证管理服务器；内核开启 BBR、`tcp_mtu_probing` 与 16 MiB 收发缓冲 |
 
 ---
 
@@ -31,7 +32,7 @@
 ### 建机必查 4 项（防止产生隐藏费用）
 1. **先设预算告警**：`Billing → Budgets & alerts` 新建月预算；展开「其他节省」**只勾选「免费层级」、不勾选「促销/赠金」**，金额设 **35 美元**（赠金耗尽前提前邮件预警）。
 2. **网络设置（最关键）**：
-   * 勾选 **允许 HTTP 流量**、**允许 HTTPS 流量**（放行 `80` / `443`）；
+   * 勾选 **允许 HTTP 流量**、**允许 HTTPS 流量**（放行 TCP `80` / `443`），并在 **VPC 网络 → 防火墙** 中额外放行入站 **UDP `8443`**（供 Hysteria2 使用）；
    * 展开网络接口 `nic0` → 网络服务层级改为 **标准 (Standard)**（默认的 Premium Tier 无 200 GiB 免费额度且大陆方向流量贵近 3 倍）；
    * 外部 IPv4 改为 **预留静态外部 IPv4 地址**。
 3. **关闭自动备份**：左侧「数据保护」→ 选 **无备份**（避开快照存储费）。
@@ -67,19 +68,26 @@
 
 ---
 
-## 三、 服务端部署（BBR + Xray VLESS REALITY）
+## 三、 服务端部署（BBR + Xray VLESS REALITY + Hysteria2）
 
 SSH 登录台湾服务器后，按顺序执行以下步骤。
 
-### 1. 开启 BBR 拥塞控制
+### 1. 开启 BBR 拥塞控制与收发缓冲区调优
+
+同时调大 UDP / TCP 内核缓冲区（16 MiB）并开启 `tcp_mtu_probing`，兼顾 Xray 与 Hysteria2 在高丢包跨境链路下的吞吐：
 
 ```bash
 cat <<EOF | sudo tee /etc/sysctl.d/99-bbr.conf
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.ipv4.tcp_rmem = 4096 131072 16777216
+net.ipv4.tcp_wmem = 4096 16384 16777216
+net.ipv4.tcp_mtu_probing = 1
 EOF
 sudo sysctl --system
-/usr/sbin/sysctl -n net.ipv4.tcp_congestion_control  # 输出 bbr 即生效
+/usr/sbin/sysctl net.ipv4.tcp_congestion_control net.core.rmem_max net.core.wmem_max
 ```
 
 ### 2. 安装 Xray 核心（推荐指定 `v26.6.27`）
@@ -178,10 +186,58 @@ sudo systemctl enable --now xray
 sudo systemctl is-active xray
 ```
 
-在本地电脑测试伪装回落是否正常（返回 `HTTP/1.1 200 OK` 即正常）：
+在本地电脑测试伪装回落是否正常（返回 `HTTP/1.1 200 OK` 或 `HTTP/2 200` 即正常）：
 
 ```bash
 curl -sI --resolve www.asus.com:443:<YOUR_SERVER_IP> https://www.asus.com/ | head -n 3
+```
+
+### 6. 加装 Hysteria2（UDP `8443`，应对晚高峰高丢包）
+
+与 Xray（`TCP 443`）零端口冲突，无需域名（使用纯 IP / SNI 自签 ECDSA 证书 + SHA-256 指纹固定，并配置 `www.asus.com` 反向伪装）。GCP 需在 VPC 防火墙放行入站 `UDP 8443`：
+
+```bash
+# 1) 安装官方 Hysteria2（自动创建 hysteria 用户与 systemd 服务）
+curl -fsSL https://get.hy2.sh/ | sudo bash
+
+# 2) 生成自签 ECDSA P-256 证书并提取 64 位 SHA-256 指纹（<HY2_CERT_SHA256>）
+sudo mkdir -p /etc/hysteria
+sudo openssl ecparam -name prime256v1 -genkey -noout -out /etc/hysteria/server.key
+sudo openssl req -new -x509 -key /etc/hysteria/server.key \
+  -out /etc/hysteria/server.crt \
+  -subj "/CN=www.asus.com" \
+  -addext "subjectAltName=DNS:www.asus.com,IP:<YOUR_SERVER_IP>" \
+  -days 3650
+sudo openssl x509 -in /etc/hysteria/server.crt -noout -fingerprint -sha256 | sed 's/.*=//; s/://g' | tr 'A-Z' 'a-z'
+
+# 3) 生成随机高强度连接密码（<HY2_PASSWORD>）并写入 /etc/hysteria/config.yaml
+openssl rand -base64 24 | tr -d '+/=' | head -c 28
+cat <<'EOF' | sudo tee /etc/hysteria/config.yaml > /dev/null
+listen: :8443
+
+tls:
+  cert: /etc/hysteria/server.crt
+  key: /etc/hysteria/server.key
+
+auth:
+  type: password
+  password: <HY2_PASSWORD>
+
+masquerade:
+  type: proxy
+  proxy:
+    url: https://www.asus.com
+    rewriteHost: true
+EOF
+
+sudo chown -R hysteria:hysteria /etc/hysteria
+sudo chmod 600 /etc/hysteria/server.key /etc/hysteria/config.yaml
+sudo chmod 644 /etc/hysteria/server.crt
+
+# 4) 启动并验证
+sudo systemctl enable --now hysteria-server
+sudo systemctl is-active hysteria-server
+sudo ss -ulnp | grep 8443
 ```
 
 ---
@@ -190,7 +246,7 @@ curl -sI --resolve www.asus.com:443:<YOUR_SERVER_IP> https://www.asus.com/ | hea
 
 ### 1. FlClash 完整分流配置模板（`gcp-tw.yaml`）
 
-替换 `<YOUR_SERVER_IP>`、`<UUID>`、`<PUBLIC_KEY>`、`<SHORT_ID>` 后即可使用。已内置 MetaCubeX 官方 `mrs` 规则集，实现**国内直连 / 海外及 AI 走台湾 / Tailscale 内网直连**，且规则集走直连拉取避免初始化卡死：
+替换 `<YOUR_SERVER_IP>`、`<UUID>`、`<PUBLIC_KEY>`、`<SHORT_ID>`、`<HY2_PASSWORD>`、`<HY2_CERT_SHA256>` 后即可使用。已内置 **`GCP-TW-自动`（`fallback` 策略组）**：在允许 UDP 的网络（家庭宽带 / 5G）优先走 `GCP-TW-Hysteria2` 抗高丢包，在屏蔽 UDP 的校园网环境下自动回退到 `GCP-TW-Reality (TCP 443)`；同时内置 MetaCubeX 官方 `mrs` 规则集，实现**国内直连 / 海外及 AI 走台湾 / Tailscale 内网直连**：
 
 ```yaml
 mixed-port: 7890
@@ -264,16 +320,39 @@ proxies:
       public-key: <PUBLIC_KEY>
       short-id: <SHORT_ID>
 
+  - name: "GCP-TW-Hysteria2"
+    type: hysteria2
+    server: <YOUR_SERVER_IP>
+    port: 8443
+    password: <HY2_PASSWORD>
+    sni: www.asus.com
+    fingerprint: <HY2_CERT_SHA256>
+    skip-cert-verify: true
+    up: "30 Mbps"
+    down: "100 Mbps"
+
 proxy-groups:
   - name: "节点选择"
     type: select
     proxies:
+      - "GCP-TW-自动"
+      - "GCP-TW-Hysteria2"
       - "GCP-TW-Reality"
       - DIRECT
+
+  - name: "GCP-TW-自动"
+    type: fallback
+    url: http://cp.cloudflare.com/generate_204
+    interval: 120
+    proxies:
+      - "GCP-TW-Hysteria2"
+      - "GCP-TW-Reality"
 
   - name: "AI 服务"
     type: select
     proxies:
+      - "GCP-TW-自动"
+      - "GCP-TW-Hysteria2"
       - "GCP-TW-Reality"
       - "节点选择"
       - DIRECT
@@ -416,7 +495,7 @@ set -euo pipefail
 LIMIT_GIB=480
 LIMIT_BYTES=$((LIMIT_GIB * 1024 * 1024 * 1024))
 STATE_FILE="/var/lib/traffic-guard.tripped"
-SERVICES=("xray")
+SERVICES=("xray" "hysteria-server")
 
 IFACE=$(ip -o -4 route show to default | awk '{print $5}' | head -n 1)
 YEAR=$(date -u +%Y)
@@ -516,6 +595,7 @@ echo "=== GCP 台湾服务器月流量统计 (${YM} UTC, 网卡 ${IFACE}) ==="
 echo "出站 (计费 TX): ${TX_GIB} GiB / ${LIMIT_GIB} GiB (${PCT}%)"
 echo "入站 (免费 RX): ${RX_GIB} GiB"
 echo "Xray 状态:      $(systemctl is-active xray 2>/dev/null || echo inactive)"
+echo "Hysteria2 状态: $(systemctl is-active hysteria-server 2>/dev/null || echo inactive)"
 if [[ -f /var/lib/traffic-guard.tripped ]]; then
   echo "熔断状态:       已触发 ($(cat /var/lib/traffic-guard.tripped))"
 else
@@ -525,7 +605,7 @@ EOF
 sudo chmod 755 /usr/local/bin/traffic
 ```
 
-配置完成后，在本地终端执行 `ssh zzy-gcp-server traffic` 即可一键查看本月出站流量、Xray 状态与熔断状态。
+配置完成后，在本地终端执行 `ssh zzy-gcp-server traffic` 即可一键查看本月出站流量、Xray / Hysteria2 状态与熔断状态。
 
 ---
 
@@ -730,12 +810,13 @@ sudo chmod 755 /usr/local/bin/traffic
 ## 七、 常用维护命令
 
 ```bash
-# 本地一键查看本月出站流量、Xray 状态与熔断状态
+# 本地一键查看本月出站流量、Xray / Hysteria2 状态与熔断状态
 ssh zzy-gcp-server traffic
 
-# 查看 Xray / vnstat / 熔断定时器运行状态与日志（服务端）
-sudo systemctl status xray vnstat traffic-guard.timer
+# 查看 Xray / Hysteria2 / vnstat / 熔断定时器运行状态与日志（服务端）
+sudo systemctl status xray hysteria-server vnstat traffic-guard.timer
 sudo journalctl -u xray -n 50 --no-pager
+sudo journalctl -u hysteria-server -n 50 --no-pager
 
 # 查看流量熔断检查日志（服务端）
 sudo journalctl -u traffic-guard.service -n 20 --no-pager
