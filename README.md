@@ -1,6 +1,6 @@
 # ZZY-GCP-server
 
-基于 **GCP 台湾节点（`asia-east1`）** 搭建个人 **VLESS + REALITY（TCP 443）+ Hysteria2（UDP 8443）双协议共存** 代理服务，配合 **`vnstat` + `systemd timer` 月流量上限自动熔断**，并结合 **GitHub Secret Gist** 实现 **FlClash** 全平台多设备订阅同步与自动回退的极简教程。
+基于 **GCP 台湾节点（`asia-east1`）** 搭建个人 **VLESS + REALITY（TCP 443）+ Hysteria2（UDP 8443）双协议共存** 代理服务，配合 **`vnstat` 流量统计（含可选的 `systemd timer` 月流量上限自动熔断，当前已停用）**，并结合 **GitHub Secret Gist** 实现 **FlClash** 全平台多设备订阅同步与自动回退的极简教程。
 
 > ⚠️ **安全说明**：本仓库为公开文档，所有 IP、UUID、密钥与订阅地址均已使用占位符代替。请勿将你的真实订阅链接或密钥上传至公开仓库或第三方在线订阅转换站。
 
@@ -10,9 +10,9 @@
 | :--- | :--- | :--- |
 | **`xray.service`** | `TCP 443` | Xray `v26.6.27` 核心，提供 VLESS + REALITY 代理（已关闭访问明细日志），校园网等封 UDP 环境下作为高兼容主/备线路 |
 | **`hysteria-server.service`** | `UDP 8443` | Hysteria2 核心（ECDSA 自签证书指纹固定 + `www.asus.com` 伪装），利用 Brutal 拥塞控制应对晚高峰高丢包链路 |
-| **`vnstat.service`** | 常驻守护进程 | 持续统计默认网卡出/入站流量，供月流量查询与熔断判断使用 |
-| **`traffic-guard.timer`** / **`.service`** | 每 5 分钟触发 | 检查当月 UTC 出站流量，达 `480 GiB` 自动停止 `xray` 与 `hysteria-server`，跨月自动恢复 |
-| **`/usr/local/bin/traffic`** | 手动命令 | 支持 `ssh zzy-gcp-server traffic` 一键查看本月流量、Xray / Hysteria2 状态与熔断状态 |
+| **`vnstat.service`** | 常驻守护进程 | 持续统计默认网卡出/入站流量，供月流量查询（及可选熔断判断）使用 |
+| **`traffic-guard.timer`** / **`.service`** | **当前已停用**（可选每 5 分钟） | 保留在服务端，未启用；如需防超额扣费可重新开启（达 `480 GiB` 自动停止代理、跨月自动恢复） |
+| **`/usr/local/bin/traffic`** | 手动命令 | 支持 `ssh zzy-gcp-server traffic` 一键查看本月出/入站流量（无限制）、Xray / Hysteria2 与熔断守护状态 |
 | **`sshd` + BBR (`fq`)** | `TCP 22` | 仅允许 SSH 公钥认证管理服务器；内核开启 BBR、`tcp_mtu_probing` 与 16 MiB 收发缓冲 |
 
 ---
@@ -471,9 +471,11 @@ rules:
 
 ---
 
-## 五、 月流量上限自动熔断（防超额扣费）
+## 五、 流量监控与可选月流量熔断
 
-GCP 按 **UTC 自然月**（北京时间每月 1 号 08:00）统计网卡**总出站流量（TX）**。利用 `vnstat` + `systemd timer` 每 5 分钟检查一次，达到上限（如 `480 GiB`）自动停止代理服务，跨入下月自动恢复（保留 SSH 管理）：
+> **当前状态**：由于 GCP 新手赠金充足，服务端已**取消月流量限制**（`traffic-guard.timer` 已执行 `disable --now` 停用，不再自动停止代理服务），仅保留 `vnstat` 统计与 `traffic` 查询命令。下方脚本与 systemd unit 仍保留在服务器上，后续赠金快用完时可随时重新启用。
+
+GCP 按 **UTC 自然月**（北京时间每月 1 号 08:00）统计网卡**总出站流量（TX）**。以下为 `vnstat` 安装与可选的 `480 GiB` 熔断守护配置（保留 SSH 管理）：
 
 ### 1. 安装依赖
 
@@ -562,7 +564,11 @@ WantedBy=timers.target
 EOF
 
 sudo systemctl daemon-reload
-sudo systemctl enable --now traffic-guard.timer
+# 如需开启 480 GiB 熔断守护：
+# sudo systemctl enable --now traffic-guard.timer
+# 当前保持停用（取消流量限制）：
+sudo systemctl disable --now traffic-guard.timer
+sudo rm -f /var/lib/traffic-guard.tripped
 ```
 
 ### 4. 创建一键流量查询命令 `/usr/local/bin/traffic`
@@ -572,7 +578,6 @@ cat <<'EOF' | sudo tee /usr/local/bin/traffic > /dev/null
 #!/usr/bin/env bash
 set -euo pipefail
 
-LIMIT_GIB=480
 IFACE=$(ip -o -4 route show to default | awk '{print $5}' | head -n 1)
 YEAR=$(date -u +%Y)
 MONTH=$(date -u +%-m)
@@ -586,23 +591,23 @@ RX_BYTES=$(vnstat -i "$IFACE" --json m 2>/dev/null | jq -r --argjson y "$YEAR" -
 ')
 TX_GIB=$(awk -v b="$TX_BYTES" 'BEGIN { printf "%.2f", b / 1073741824 }')
 RX_GIB=$(awk -v b="$RX_BYTES" 'BEGIN { printf "%.2f", b / 1073741824 }')
-PCT=$(awk -v b="$TX_BYTES" -v l="$LIMIT_GIB" 'BEGIN { printf "%.1f", (b / (l * 1073741824)) * 100 }')
+
+GUARD_ENABLED=$(systemctl is-enabled traffic-guard.timer 2>/dev/null || true)
+GUARD_ACTIVE=$(systemctl is-active traffic-guard.timer 2>/dev/null || true)
+XRAY_STATE=$(systemctl is-active xray 2>/dev/null || true)
+HY2_STATE=$(systemctl is-active hysteria-server 2>/dev/null || true)
 
 echo "=== GCP 台湾服务器月流量统计 (${YM} UTC, 网卡 ${IFACE}) ==="
-echo "出站 (计费 TX): ${TX_GIB} GiB / ${LIMIT_GIB} GiB (${PCT}%)"
+echo "出站 (计费 TX): ${TX_GIB} GiB (无限制)"
 echo "入站 (免费 RX): ${RX_GIB} GiB"
-echo "Xray 状态:      $(systemctl is-active xray 2>/dev/null || echo inactive)"
-echo "Hysteria2 状态: $(systemctl is-active hysteria-server 2>/dev/null || echo inactive)"
-if [[ -f /var/lib/traffic-guard.tripped ]]; then
-  echo "熔断状态:       已触发 ($(cat /var/lib/traffic-guard.tripped))"
-else
-  echo "熔断状态:       正常未触发"
-fi
+echo "Xray 状态:      ${XRAY_STATE:-inactive}"
+echo "Hysteria2 状态: ${HY2_STATE:-inactive}"
+echo "流量熔断守护:   ${GUARD_ENABLED:-disabled} / ${GUARD_ACTIVE:-inactive}"
 EOF
 sudo chmod 755 /usr/local/bin/traffic
 ```
 
-配置完成后，在本地终端执行 `ssh zzy-gcp-server traffic` 即可一键查看本月出站流量、Xray / Hysteria2 状态与熔断状态。
+配置完成后，在本地终端执行 `ssh zzy-gcp-server traffic` 即可一键查看本月出/入站流量、Xray / Hysteria2 状态与熔断守护开关状态。
 
 ---
 
@@ -807,8 +812,12 @@ sudo chmod 755 /usr/local/bin/traffic
 ## 七、 常用维护命令
 
 ```bash
-# 本地一键查看本月出站流量、Xray / Hysteria2 状态与熔断状态
+# 本地一键查看本月出站流量、Xray / Hysteria2 与熔断守护状态
 ssh zzy-gcp-server traffic
+
+# 停用 / 重新启用 480 GiB 月流量熔断守护（服务端）
+sudo systemctl disable --now traffic-guard.timer
+sudo systemctl enable --now traffic-guard.timer
 
 # 查看 Xray / Hysteria2 / vnstat / 熔断定时器运行状态与日志（服务端）
 sudo systemctl status xray hysteria-server vnstat traffic-guard.timer
